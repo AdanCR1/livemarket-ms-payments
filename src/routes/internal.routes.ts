@@ -8,7 +8,6 @@ import { z } from 'zod';
 
 const internalRoutes = new Hono<AppContext>();
 
-// Middleware M2M obligatorio
 internalRoutes.use('*', async (c, next) => {
   const key = c.req.header('X-Internal-Key');
   if (!key || key !== c.env.PAYMENTS_INTERNAL_KEY) {
@@ -17,19 +16,13 @@ internalRoutes.use('*', async (c, next) => {
   await next();
 });
 
-// ─── POST /expire ─────────────────────────────────────────────────────────────
 internalRoutes.post('/expire', async (c) => {
   const supabase = createSupabaseAdmin(c.env);
   const { data, error } = await supabase.rpc('expire_ms6_records');
-
-  if (error) {
-    return c.json({ success: false, error: error.message }, 500);
-  }
-
+  if (error) return c.json({ success: false, error: error.message }, 500);
   return c.json({ success: true, data });
 });
 
-// ─── POST /process-outbox (claim atómico, sin envíos duplicados en paralelo) ───
 internalRoutes.post('/process-outbox', async (c) => {
   const text = await c.req.text();
   let body;
@@ -58,7 +51,6 @@ internalRoutes.get('/payments/:id/proof', async (c) => {
   }
 });
 
-// Repara pagos ya procesados que quedaron sin escrow por caída tras el RPC.
 internalRoutes.post('/escrow/reconcile-paid', async (c) => {
   const supabase = createSupabaseAdmin(c.env);
   const { data: payments, error } = await supabase
@@ -106,7 +98,6 @@ internalRoutes.post('/escrow/reconcile-paid', async (c) => {
   return c.json({ success: true, checked: (payments ?? []).length, repaired, failed });
 });
 
-// ─── POST /escrow/delivered ───────────────────────────────────────────────────
 internalRoutes.post('/escrow/delivered', async (c) => {
   const body = await c.req.json().catch(() => null);
   if (typeof body?.order_id !== 'string') {
@@ -127,7 +118,6 @@ internalRoutes.post('/escrow/delivered', async (c) => {
   return c.json({ success: true, data });
 });
 
-// ─── POST /escrow/dispute (FREEZE, REFUND_TO_BUYER, RELEASE_TO_SELLER) ───────
 internalRoutes.post('/escrow/dispute', async (c) => {
   const body = await c.req.json().catch(() => null);
   const allowedActions = ['FREEZE', 'REFUND_TO_BUYER', 'RELEASE_TO_SELLER'];
@@ -139,7 +129,8 @@ internalRoutes.post('/escrow/dispute', async (c) => {
   const { data, error } = await supabase.rpc('resolve_escrow_dispute', {
     p_order_id: body.order_id,
     p_action: body.action,
-    p_notes: body.reason || 'Resolución automática desde logística',
+    p_notes: body.reason || 'Resolución desde logística',
+    p_seller_user_id: typeof body?.seller_user_id === 'string' ? body.seller_user_id : null,
   });
 
   if (error || !data?.success) {
@@ -149,7 +140,6 @@ internalRoutes.post('/escrow/dispute', async (c) => {
   return c.json({ success: true, data });
 });
 
-// ─── POST /escrow/process-settlements ─────────────────────────────────────────
 internalRoutes.post('/escrow/process-settlements', async (c) => {
   if (c.env.ESCROW_AUTO_SETTLEMENT_VERIFIED !== 'true') {
     return c.json({ success: false, error: 'Liquidación automática deshabilitada' }, 503);
@@ -172,6 +162,7 @@ internalRoutes.post('/escrow/process-settlements', async (c) => {
       p_order_id: esc.order_id,
       p_action: 'RELEASE_TO_SELLER',
       p_notes: 'Liberación automática: periodo finalizado sin reclamos',
+      p_seller_user_id: null,
     });
 
     if (data?.success) settledCount++;
