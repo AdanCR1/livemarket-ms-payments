@@ -30,70 +30,116 @@ internalRoutes.post('/expire', async (c) => {
 });
 
 // ─── POST /process-outbox (claim atómico, sin envíos duplicados en paralelo) ───
-internalRoutes.post('/process-outbox', async c => {
+internalRoutes.post('/process-outbox', async (c) => {
   const text = await c.req.text();
   let body;
-  try { body = text ? JSON.parse(text) : {}; } catch { return c.json({success:false},400); }
-  const parsed=z.object({payment_id:z.string().uuid().optional(),outbox_id:z.string().uuid().optional()}).strict().safeParse(body);
-  if(!parsed.success || (parsed.data.payment_id && parsed.data.outbox_id))return c.json({success:false},400);
-  const result = await processPaymentOutbox(c.env,parsed.data);
+  try {
+    body = text ? JSON.parse(text) : {};
+  } catch {
+    return c.json({ success: false }, 400);
+  }
+  const parsed = z
+    .object({ payment_id: z.string().uuid().optional(), outbox_id: z.string().uuid().optional() })
+    .strict()
+    .safeParse(body);
+  if (!parsed.success || (parsed.data.payment_id && parsed.data.outbox_id)) {
+    return c.json({ success: false }, 400);
+  }
+  const result = await processPaymentOutbox(c.env, parsed.data);
   return c.json(result, result.success ? 200 : 503);
 });
 
-internalRoutes.get('/payments/:id/proof',async c=>{
-  if(!z.string().uuid().safeParse(c.req.param('id')).success)return c.json({success:false},400);
-  try{return c.json({success:true,data:await persistedPayment(c.env,c.req.param('id'))});}
-  catch{return c.json({success:false,code:'PAYMENT_PROOF_UNAVAILABLE'},503);}
+internalRoutes.get('/payments/:id/proof', async (c) => {
+  if (!z.string().uuid().safeParse(c.req.param('id')).success) return c.json({ success: false }, 400);
+  try {
+    return c.json({ success: true, data: await persistedPayment(c.env, c.req.param('id')) });
+  } catch {
+    return c.json({ success: false, code: 'PAYMENT_PROOF_UNAVAILABLE' }, 503);
+  }
 });
 
 // Repara pagos ya procesados que quedaron sin escrow por caída tras el RPC.
-// No cobra nuevamente ni cambia el estado del pedido.
-internalRoutes.post('/escrow/reconcile-paid',async c=>{
- const supabase=createSupabaseAdmin(c.env);
- const {data:payments,error}=await supabase.from('payments')
+internalRoutes.post('/escrow/reconcile-paid', async (c) => {
+  const supabase = createSupabaseAdmin(c.env);
+  const { data: payments, error } = await supabase
+    .from('payments')
     .select('id,reference_id,target_store_id,payer_account_id,amount,currency')
-    .eq('purpose','ORDER_PAYMENT').eq('status','PAID')
-    .order('paid_at',{ascending:false}).limit(50);
- if(error)return c.json({success:false,error:'No se pudo consultar pagos'},500);
- let repaired=0,failed=0;
- for(const p of payments??[]){
-  const {data:existing}=await supabase.from('escrow_settlements').select('id')
-    .eq('payment_id',p.id).maybeSingle();
-  if(existing)continue;
-  // La identidad del comprador se consulta en MS4; puede ser distinta del pagador.
-  let customerId:string|null=null;
-  try {
-    const quote = await trustedOrderQuote(c.env,p.reference_id);
-    customerId = quote.customer_id;
-  }catch{ /* reintento programado */ }
-  if(!customerId){failed++;continue;}
-  const {error:insertError}=await supabase.from('escrow_settlements').insert({
-    payment_id:p.id,order_id:p.reference_id,store_id:p.target_store_id,
-    customer_id:customerId,amount:p.amount,currency:p.currency,status:'HELD'
-  });
-  if(insertError){failed++;console.error('Reparación escrow falló',p.id,insertError.message);}
-  else repaired++;
- }
- return c.json({success:true,checked:(payments??[]).length,repaired,failed});
+    .eq('purpose', 'ORDER_PAYMENT')
+    .eq('status', 'PAID')
+    .order('paid_at', { ascending: false })
+    .limit(50);
+  if (error) return c.json({ success: false, error: 'No se pudo consultar pagos' }, 500);
+  let repaired = 0,
+    failed = 0;
+  for (const p of payments ?? []) {
+    const { data: existing } = await supabase
+      .from('escrow_settlements')
+      .select('id')
+      .eq('payment_id', p.id)
+      .maybeSingle();
+    if (existing) continue;
+    let customerId: string | null = null;
+    try {
+      const quote = await trustedOrderQuote(c.env, p.reference_id);
+      customerId = quote.customer_id;
+    } catch {
+      /* reintento programado */
+    }
+    if (!customerId) {
+      failed++;
+      continue;
+    }
+    const { error: insertError } = await supabase.from('escrow_settlements').insert({
+      payment_id: p.id,
+      order_id: p.reference_id,
+      store_id: p.target_store_id,
+      customer_id: customerId,
+      amount: p.amount,
+      currency: p.currency,
+      status: 'HELD',
+    });
+    if (insertError) {
+      failed++;
+      console.error('Reparación escrow falló', p.id, insertError.message);
+    } else repaired++;
+  }
+  return c.json({ success: true, checked: (payments ?? []).length, repaired, failed });
 });
 
 // ─── POST /escrow/delivered ───────────────────────────────────────────────────
-internalRoutes.post('/escrow/delivered', c => c.json({
-  success: false, error: 'El evento de llegada no acredita recepción'
-}, 503));
+internalRoutes.post('/escrow/delivered', async (c) => {
+  const body = await c.req.json().catch(() => null);
+  if (typeof body?.order_id !== 'string') {
+    return c.json({ success: false, error: 'Se requiere order_id' }, 400);
+  }
+  const minutes = typeof body?.timer_minutes === 'number' && body.timer_minutes > 0 ? body.timer_minutes : 5;
 
-// ─── POST /escrow/dispute ─────────────────────────────────────────────────────
+  const supabase = createSupabaseAdmin(c.env);
+  const { data, error } = await supabase.rpc('start_escrow_timer', {
+    p_order_id: body.order_id,
+    p_minutes: minutes,
+  });
+
+  if (error || !data?.success) {
+    return c.json({ success: false, error: error?.message || data?.error }, 400);
+  }
+
+  return c.json({ success: true, data });
+});
+
+// ─── POST /escrow/dispute (FREEZE, REFUND_TO_BUYER, RELEASE_TO_SELLER) ───────
 internalRoutes.post('/escrow/dispute', async (c) => {
   const body = await c.req.json().catch(() => null);
-  if (typeof body?.order_id !== 'string' || body?.action !== 'FREEZE') {
-    return c.json({ success: false, error: 'Se requiere order_id y acción FREEZE' }, 400);
+  const allowedActions = ['FREEZE', 'REFUND_TO_BUYER', 'RELEASE_TO_SELLER'];
+  if (typeof body?.order_id !== 'string' || !allowedActions.includes(body?.action)) {
+    return c.json({ success: false, error: 'Se requiere order_id y acción válida' }, 400);
   }
 
   const supabase = createSupabaseAdmin(c.env);
   const { data, error } = await supabase.rpc('resolve_escrow_dispute', {
     p_order_id: body.order_id,
     p_action: body.action,
-    p_notes: body.reason || 'Disputa reportada por el comprador',
+    p_notes: body.reason || 'Resolución automática desde logística',
   });
 
   if (error || !data?.success) {
